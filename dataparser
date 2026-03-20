@@ -1,0 +1,383 @@
+"""
+allvue_pipeline.py
+------------------
+Example script: Parse and load data from the Allvue API in both
+JSON and XML formats with data integrity and consistency checks.
+"""
+ 
+import json
+import logging
+import re
+import xml.etree.ElementTree as ET
+from dataclasses import dataclass, field
+from datetime import datetime
+from typing import Any, Optional
+ 
+import requests
+ 
+# ---------------------------------------------------------------------------
+# Logging
+# ---------------------------------------------------------------------------
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s  %(levelname)-8s  %(message)s",
+)
+log = logging.getLogger(__name__)
+ 
+ 
+# ---------------------------------------------------------------------------
+# Configuration
+# ---------------------------------------------------------------------------
+@dataclass
+class AllvueConfig:
+    base_url: str
+    client_id: str
+    client_secret: str
+    page_size: int = 100
+    timeout: int = 30
+ 
+ 
+# ---------------------------------------------------------------------------
+# Authentication
+# ---------------------------------------------------------------------------
+class AllvueAuth:
+    """Handles OAuth2 token lifecycle for the Allvue API."""
+ 
+    def __init__(self, config: AllvueConfig) -> None:
+        self.config = config
+        self._token: Optional[str] = None
+        self._expires_at: Optional[datetime] = None
+ 
+    def get_token(self) -> str:
+        if self._token and self._expires_at and datetime.utcnow() < self._expires_at:
+            return self._token
+ 
+        response = requests.post(
+            f"{self.config.base_url}/oauth/token",
+            data={
+                "grant_type": "client_credentials",
+                "client_id": self.config.client_id,
+                "client_secret": self.config.client_secret,
+            },
+            timeout=self.config.timeout,
+        )
+        response.raise_for_status()
+        payload = response.json()
+ 
+        self._token = payload["access_token"]
+        self._expires_at = datetime.utcnow().__class__.fromtimestamp(
+            datetime.utcnow().timestamp() + payload.get("expires_in", 3600) - 60
+        )
+        log.info("Obtained new Allvue access token (expires ~%s)", self._expires_at)
+        return self._token
+ 
+ 
+# ---------------------------------------------------------------------------
+# Data models
+# ---------------------------------------------------------------------------
+@dataclass
+class Fund:
+    fund_id: str
+    fund_name: str
+    currency: str
+    nav: float
+    as_of_date: str
+    source_format: str  # "json" | "xml"
+    raw: dict[str, Any] = field(default_factory=dict)
+ 
+ 
+# ---------------------------------------------------------------------------
+# JSON parser
+# ---------------------------------------------------------------------------
+class JSONParser:
+    """
+    Parses Allvue fund data returned in JSON format.
+    Validates required fields and coerces types.
+    """
+ 
+    REQUIRED_FIELDS = {"fundId", "fundName", "currency", "nav", "asOfDate"}
+ 
+    def parse(self, data: list[dict]) -> list[Fund]:
+        funds: list[Fund] = []
+        for idx, record in enumerate(data):
+            try:
+                funds.append(self._parse_record(record, idx))
+            except (KeyError, ValueError, TypeError) as exc:
+                log.warning("JSON record %d skipped – %s", idx, exc)
+        log.info("JSON parser: %d/%d records succeeded", len(funds), len(data))
+        return funds
+ 
+    def _parse_record(self, rec: dict, idx: int) -> Fund:
+        missing = self.REQUIRED_FIELDS - rec.keys()
+        if missing:
+            raise KeyError(f"missing fields: {missing}")
+ 
+        nav = float(rec["nav"])  # raises ValueError if non-numeric
+        if nav < 0:
+            raise ValueError(f"negative NAV: {nav}")
+ 
+        currency = rec["currency"].strip().upper()
+        if not re.fullmatch(r"[A-Z]{3}", currency):
+            raise ValueError(f"invalid currency code: {currency!r}")
+ 
+        return Fund(
+            fund_id=str(rec["fundId"]).strip(),
+            fund_name=str(rec["fundName"]).strip(),
+            currency=currency,
+            nav=nav,
+            as_of_date=rec["asOfDate"],
+            source_format="json",
+            raw=rec,
+        )
+ 
+ 
+# ---------------------------------------------------------------------------
+# XML parser
+# ---------------------------------------------------------------------------
+class XMLParser:
+    """
+    Parses Allvue fund data returned in XML format.
+    Handles namespaces and validates structure.
+ 
+    Expected XML shape:
+        <Funds xmlns="http://allvue.com/schema/funds/v1">
+          <Fund>
+            <FundId>...</FundId>
+            <FundName>...</FundName>
+            <Currency>...</Currency>
+            <NAV>...</NAV>
+            <AsOfDate>...</AsOfDate>
+          </Fund>
+          ...
+        </Funds>
+    """
+ 
+    NAMESPACE = "http://allvue.com/schema/funds/v1"
+ 
+    def parse(self, xml_text: str) -> list[Fund]:
+        try:
+            root = ET.fromstring(xml_text)
+        except ET.ParseError as exc:
+            log.error("XML parse error: %s", exc)
+            return []
+ 
+        ns = {"av": self.NAMESPACE}
+        fund_elements = root.findall("av:Fund", ns)
+        if not fund_elements:
+            # Fallback: try without namespace (some Allvue endpoints omit it)
+            fund_elements = root.findall("Fund")
+ 
+        funds: list[Fund] = []
+        for idx, elem in enumerate(fund_elements):
+            try:
+                funds.append(self._parse_element(elem, ns, idx))
+            except (ValueError, AttributeError) as exc:
+                log.warning("XML element %d skipped – %s", idx, exc)
+ 
+        log.info("XML parser: %d/%d elements succeeded", len(funds), len(fund_elements))
+        return funds
+ 
+    def _text(self, elem: ET.Element, tag: str, ns: dict) -> str:
+        node = elem.find(f"av:{tag}", ns) or elem.find(tag)
+        if node is None or node.text is None:
+            raise ValueError(f"<{tag}> missing or empty")
+        return node.text.strip()
+ 
+    def _parse_element(self, elem: ET.Element, ns: dict, idx: int) -> Fund:
+        fund_id   = self._text(elem, "FundId",   ns)
+        fund_name = self._text(elem, "FundName", ns)
+        currency  = self._text(elem, "Currency", ns).upper()
+        nav_str   = self._text(elem, "NAV",      ns)
+        as_of     = self._text(elem, "AsOfDate", ns)
+ 
+        nav = float(nav_str)
+        if nav < 0:
+            raise ValueError(f"negative NAV: {nav}")
+        if not re.fullmatch(r"[A-Z]{3}", currency):
+            raise ValueError(f"invalid currency: {currency!r}")
+ 
+        return Fund(
+            fund_id=fund_id,
+            fund_name=fund_name,
+            currency=currency,
+            nav=nav,
+            as_of_date=as_of,
+            source_format="xml",
+            raw={"xml_index": idx},
+        )
+ 
+ 
+# ---------------------------------------------------------------------------
+# Data integrity layer
+# ---------------------------------------------------------------------------
+class IntegrityChecker:
+    """
+    Cross-platform consistency checks applied after parsing.
+    Deduplicates, normalises dates, and flags anomalies.
+    """
+ 
+    def run(self, funds: list[Fund]) -> list[Fund]:
+        funds = self._deduplicate(funds)
+        funds = self._normalise_dates(funds)
+        funds = self._flag_anomalies(funds)
+        log.info("Integrity check complete: %d records retained", len(funds))
+        return funds
+ 
+    def _deduplicate(self, funds: list[Fund]) -> list[Fund]:
+        seen: dict[str, Fund] = {}
+        dupes = 0
+        for f in funds:
+            key = f"{f.fund_id}|{f.as_of_date}"
+            if key in seen:
+                dupes += 1
+                log.debug("Duplicate dropped: fund_id=%s date=%s", f.fund_id, f.as_of_date)
+            else:
+                seen[key] = f
+        if dupes:
+            log.warning("Dropped %d duplicate records", dupes)
+        return list(seen.values())
+ 
+    def _normalise_dates(self, funds: list[Fund]) -> list[Fund]:
+        formats = ["%Y-%m-%d", "%d/%m/%Y", "%m/%d/%Y", "%Y%m%d"]
+        for f in funds:
+            for fmt in formats:
+                try:
+                    f.as_of_date = datetime.strptime(f.as_of_date, fmt).strftime("%Y-%m-%d")
+                    break
+                except ValueError:
+                    continue
+        return funds
+ 
+    def _flag_anomalies(self, funds: list[Fund]) -> list[Fund]:
+        clean = []
+        for f in funds:
+            if f.nav == 0.0:
+                log.warning("Zero NAV flagged: fund_id=%s", f.fund_id)
+            clean.append(f)
+        return clean
+ 
+ 
+# ---------------------------------------------------------------------------
+# Loader (stub — swap in your DB/data lake client)
+# ---------------------------------------------------------------------------
+class DataLoader:
+    """
+    Loads validated Fund records into a target system.
+    Replace `_upsert` with your actual DB or API client call.
+    """
+ 
+    def load(self, funds: list[Fund]) -> int:
+        loaded = 0
+        for f in funds:
+            try:
+                self._upsert(f)
+                loaded += 1
+            except Exception as exc:  # noqa: BLE001
+                log.error("Load failed for fund_id=%s – %s", f.fund_id, exc)
+        log.info("Loaded %d/%d records", loaded, len(funds))
+        return loaded
+ 
+    def _upsert(self, fund: Fund) -> None:
+        # TODO: replace with e.g. SQLAlchemy session.merge(FundModel(**vars(fund)))
+        log.debug(
+            "UPSERT fund_id=%-12s nav=%12.2f currency=%s date=%s [%s]",
+            fund.fund_id, fund.nav, fund.currency, fund.as_of_date, fund.source_format,
+        )
+ 
+ 
+# ---------------------------------------------------------------------------
+# API client — paginated fetch
+# ---------------------------------------------------------------------------
+class AllvueClient:
+    """Thin HTTP client with pagination support for both JSON and XML endpoints."""
+ 
+    def __init__(self, config: AllvueConfig) -> None:
+        self.config = config
+        self.auth = AllvueAuth(config)
+        self.session = requests.Session()
+ 
+    def _headers(self, accept: str) -> dict[str, str]:
+        return {
+            "Authorization": f"Bearer {self.auth.get_token()}",
+            "Accept": accept,
+        }
+ 
+    def fetch_json(self, endpoint: str) -> list[dict]:
+        """Fetch all pages from a JSON endpoint."""
+        results: list[dict] = []
+        page = 1
+        while True:
+            resp = self.session.get(
+                f"{self.config.base_url}/{endpoint}",
+                headers=self._headers("application/json"),
+                params={"page": page, "pageSize": self.config.page_size},
+                timeout=self.config.timeout,
+            )
+            resp.raise_for_status()
+            body = resp.json()
+ 
+            items = body.get("data") or body if isinstance(body, list) else []
+            if not items:
+                break
+            results.extend(items)
+            log.info("JSON page %d: +%d records (total %d)", page, len(items), len(results))
+ 
+            if len(items) < self.config.page_size:
+                break
+            page += 1
+ 
+        return results
+ 
+    def fetch_xml(self, endpoint: str) -> str:
+        """Fetch full XML response (single payload, no pagination assumed)."""
+        resp = self.session.get(
+            f"{self.config.base_url}/{endpoint}",
+            headers=self._headers("application/xml"),
+            timeout=self.config.timeout,
+        )
+        resp.raise_for_status()
+        return resp.text
+ 
+ 
+# ---------------------------------------------------------------------------
+# Pipeline orchestrator
+# ---------------------------------------------------------------------------
+def run_pipeline(config: AllvueConfig) -> None:
+    client  = AllvueClient(config)
+    checker = IntegrityChecker()
+    loader  = DataLoader()
+ 
+    all_funds: list[Fund] = []
+ 
+    # --- JSON path ---
+    log.info("=== Fetching JSON data ===")
+    json_data = client.fetch_json("api/v1/funds")
+    json_funds = JSONParser().parse(json_data)
+    all_funds.extend(json_funds)
+ 
+    # --- XML path ---
+    log.info("=== Fetching XML data ===")
+    xml_text = client.fetch_xml("api/v1/funds.xml")
+    xml_funds = XMLParser().parse(xml_text)
+    all_funds.extend(xml_funds)
+ 
+    # --- Integrity + load ---
+    log.info("=== Running integrity checks on %d records ===", len(all_funds))
+    clean_funds = checker.run(all_funds)
+ 
+    log.info("=== Loading %d records ===", len(clean_funds))
+    loaded = loader.load(clean_funds)
+    log.info("Pipeline complete: %d records loaded.", loaded)
+ 
+ 
+# ---------------------------------------------------------------------------
+# Entry point
+# ---------------------------------------------------------------------------
+if __name__ == "__main__":
+    cfg = AllvueConfig(
+        base_url="https://your-allvue-instance.example.com",
+        client_id="YOUR_CLIENT_ID",
+        client_secret="YOUR_CLIENT_SECRET",
+    )
+    run_pipeline(cfg)
+ 
